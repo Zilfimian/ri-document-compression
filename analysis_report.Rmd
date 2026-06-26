@@ -1,0 +1,258 @@
+---
+title: "AI Summarization & Information Cost — Analysis Report"
+subtitle: "Rational-Inattention measurement study (FOMC minutes · 10-K/10-Q MD&A · crypto whitepapers)"
+date: "`r format(Sys.Date())`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+
+# install-if-missing (so the report just knits)
+need <- c("ggplot2", "sandwich", "lmtest")
+inst <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
+if (length(inst)) install.packages(inst, repos = "https://cloud.r-project.org")
+library(ggplot2); library(sandwich); library(lmtest)
+
+MFILE <- "data/processed/measures.csv"
+HAVE  <- file.exists(MFILE)
+```
+
+```{r no-data, eval=!HAVE, results='asis', echo=FALSE}
+cat("> **`data/processed/measures.csv` not found.** Run `scripts/20_measure_corpus.R` first ",
+    "(it needs `corpus.csv` from `05_ingest_corpus.R`). This report knits once that file exists.\n")
+knitr::knit_exit()
+```
+
+```{r load}
+m <- read.csv(MFILE, stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+z <- function(x) as.numeric(scale(x))
+COST  <- c("fk", "surprisal", "gzip", "mtld", "concentration")   # info-cost dimensions
+LABEL <- c(fk = "Flesch–Kincaid", surprisal = "Surprisal", gzip = "gzip (redundancy)",
+           mtld = "MTLD", concentration = "Concentration")
+oc <- paste0("orig_", COST); sc <- paste0("sum_", COST)
+m$type <- factor(m$type)
+```
+
+# Corpus overview & balance
+
+```{r overview}
+knitr::kable(as.data.frame(table(Type = m$type)), caption = "Documents per type")
+
+len <- do.call(rbind, by(m$orig_words, m$type, function(x)
+  round(quantile(x, c(0, .25, .5, .75, 1), na.rm = TRUE))))
+knitr::kable(len, caption = "Original length (words) by type: min / Q25 / median / Q75 / max")
+
+ggplot(m, aes(orig_words, fill = type)) +
+  geom_histogram(bins = 30, alpha = .7) + facet_wrap(~type, scales = "free_y") +
+  labs(title = "Original document length by type", x = "words", y = "count") + theme_minimal()
+```
+
+# Data-quality / error checks
+
+```{r checks}
+miss <- sapply(m, function(x) sum(is.na(x)))
+knitr::kable(data.frame(column = names(miss), n_NA = as.integer(miss)),
+             caption = "Missing values per column")
+
+rng <- function(x) c(min = min(x, na.rm = TRUE), max = max(x, na.rm = TRUE))
+chk <- rbind(ILI = rng(m$ILI), SPI = rng(m$SPI), compression = rng(m$compression))
+knitr::kable(round(chk, 3), caption = "Range checks (expect ILI,SPI in [0,1]; compression <1)")
+
+cat("Docs with a summary:", sum(!is.na(m$summary) & nzchar(m$summary)), "/", nrow(m), "\n")
+cat("Docs with complete ORIGINAL cost dims:", sum(complete.cases(m[, oc])), "/", nrow(m), "\n")
+cat("Flagged compression >= 1 (summary not shorter):", sum(m$compression >= 1, na.rm = TRUE), "\n")
+```
+
+# Measure descriptives (original vs summary, by type)
+
+```{r descriptives}
+measures_long <- function(prefix) {
+  d <- m[, c("type", paste0(prefix, c("_words", "_fk", "_mtld", "_gzip",
+                                      "_concentration", "_surprisal", "_perplexity")))]
+  names(d) <- c("type", "words", "fk", "mtld", "gzip", "concentration", "surprisal", "perplexity")
+  d$version <- prefix; d
+}
+both <- rbind(cbind(measures_long("orig"), v = "original"),
+              cbind(measures_long("sum"),  v = "summary"))
+agg <- aggregate(. ~ type + v, data = both[, setdiff(names(both), "version")],
+                 FUN = function(x) round(mean(x, na.rm = TRUE), 2))
+knitr::kable(agg, caption = "Mean of each measure by type and version (original vs summary)")
+```
+
+```{r paired-measure-plots, fig.height=6}
+pl <- both
+pl$v <- factor(pl$v, levels = c("original", "summary"))
+mk <- function(meas) data.frame(type = pl$type, v = pl$v, measure = meas, value = pl[[meas]])
+long2 <- do.call(rbind, lapply(c("fk", "surprisal", "gzip", "mtld", "concentration"), mk))
+ggplot(long2, aes(v, value, fill = type)) +
+  geom_boxplot(outlier.size = .5) +
+  facet_wrap(~measure, scales = "free_y") +
+  labs(title = "Cost measures: original vs summary, by type", x = NULL) + theme_minimal()
+```
+
+# Length vs. density decomposition
+
+Summaries are both **shorter** and (per-token) **denser**; report them separately so "shorter" is not confused with "denser".
+
+```{r length-density}
+dd <- data.frame(type = m$type,
+                 d_logwords  = log(m$sum_words) - log(m$orig_words),
+                 d_surprisal = m$sum_surprisal - m$orig_surprisal,
+                 d_concentr  = m$sum_concentration - m$orig_concentration)
+ggplot(dd, aes(d_logwords, d_surprisal, color = type)) + geom_point(alpha = .7) +
+  geom_hline(yintercept = 0, lty = 2) + geom_vline(xintercept = 0, lty = 2) +
+  labs(title = "Shorter (left) vs denser (up): change from original to summary",
+       x = "Δ log(words)", y = "Δ surprisal (nats/token)") + theme_minimal()
+```
+
+# Information Cost Index (ICI) via PCA
+
+ICI = first principal component of the standardized original cost dimensions. **Components are reported separately** (no black-box single number). PC1 is oriented so higher = higher surprisal.
+
+```{r pca-ici}
+cc  <- complete.cases(m[, oc])
+X   <- scale(as.matrix(m[cc, oc]))
+pca <- prcomp(X)
+if (pca$rotation["surprisal", 1] < 0) {            # orient consistently
+  pca$rotation[, 1] <- -pca$rotation[, 1]; pca$x[, 1] <- -pca$x[, 1]
+}
+ctr <- attr(X, "scaled:center"); scl <- attr(X, "scaled:scale")
+
+m$ICI_orig <- NA_real_; m$ICI_orig[cc] <- pca$x[, 1]
+m$ICI_sum  <- NA_real_
+m$ICI_sum[cc] <- as.numeric(scale(as.matrix(m[cc, sc]), center = ctr, scale = scl) %*% pca$rotation[, 1])
+m$dICI <- m$ICI_sum - m$ICI_orig
+
+knitr::kable(round(pca$rotation[, 1:min(3, ncol(pca$rotation))], 3),
+             caption = "PCA loadings (PC1 = ICI)")
+knitr::kable(round(t(summary(pca)$importance), 3), caption = "Variance explained")
+```
+
+# Signal-to-Noise Ratio (SNR)
+
+```{r snr}
+m$SNR <- z(m$orig_concentration) / z(m$orig_gzip)   # numerator concentration / denominator redundancy
+m$d_logwords <- log(m$sum_words) - log(m$orig_words)
+summary(m$SNR)
+```
+
+# H1 — Do AI summaries reduce ICI? (paired, length-controlled)
+
+```{r h1}
+cat("Paired t-test of ICI (summary vs original):\n")
+print(t.test(m$ICI_sum, m$ICI_orig, paired = TRUE))
+
+# long format with document clusters + length control
+long <- rbind(
+  data.frame(doc_id = m$doc_id, type = m$type, ICI = m$ICI_orig, words = m$orig_words, version = "original"),
+  data.frame(doc_id = m$doc_id, type = m$type, ICI = m$ICI_sum,  words = m$sum_words,  version = "summary"))
+long$version <- factor(long$version, levels = c("original", "summary"))
+fit_h1 <- lm(ICI ~ version + log(words), data = long)
+cat("\nVersion effect, SE clustered by document:\n")
+print(coeftest(fit_h1, vcov = vcovCL, cluster = ~doc_id))
+```
+
+# H2 — Does the ICI change differ by document TYPE?
+
+```{r h2}
+fit_h2 <- lm(dICI ~ type, data = m)
+print(coeftest(fit_h2, vcov = vcovHC))
+knitr::kable(aggregate(dICI ~ type, m, function(x) round(mean(x, na.rm = TRUE), 3)),
+             caption = "Mean ICI change (summary - original) by type")
+ggplot(m, aes(type, dICI, fill = type)) + geom_boxplot() +
+  geom_hline(yintercept = 0, lty = 2) +
+  labs(title = "H2: ICI change by document type", y = "ΔICI") + theme_minimal()
+```
+
+# H3 — Efficiency trade-off: compression vs ILI vs SPI
+
+High ILI + high SPI = efficient (cut noise, kept signal); high ILI + low SPI = destructive.
+
+```{r h3}
+knitr::kable(round(cor(m[, c("compression", "ILI", "SPI")], use = "pairwise.complete.obs"), 3),
+             caption = "Correlations among compression, ILI, SPI")
+ggplot(m, aes(ILI, SPI, color = type, size = compression)) + geom_point(alpha = .7) +
+  geom_hline(yintercept = median(m$SPI, na.rm = TRUE), lty = 2) +
+  geom_vline(xintercept = median(m$ILI, na.rm = TRUE), lty = 2) +
+  labs(title = "H3: ILI vs SPI (efficient = upper-right, destructive = lower-right)") +
+  theme_minimal()
+```
+
+# H4 — Does the ICI change depend on CONTINUOUS SNR?
+
+```{r h4}
+fit_h4 <- lm(dICI ~ SNR + d_logwords, data = m)
+print(coeftest(fit_h4, vcov = vcovHC))
+fit_h4b <- lm(dICI ~ SNR * type + d_logwords, data = m)  # SNR x type interaction
+cat("\nSNR x type interaction:\n"); print(coeftest(fit_h4b, vcov = vcovHC))
+ggplot(m, aes(SNR, dICI, color = type)) + geom_point(alpha = .6) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(title = "H4: ICI change vs SNR", y = "ΔICI") + theme_minimal()
+```
+
+# PCA map of the cost space
+
+```{r pca-map}
+sc2 <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2], type = m$type[cc])
+ld  <- as.data.frame(pca$rotation[, 1:2]); ld$lab <- LABEL[rownames(ld)]
+ggplot(sc2, aes(PC1, PC2, color = type)) + geom_point(alpha = .6) +
+  geom_segment(data = ld, aes(0, 0, xend = PC1 * 3, yend = PC2 * 3),
+               inherit.aes = FALSE, arrow = arrow(length = unit(.2, "cm")), color = "grey30") +
+  geom_text(data = ld, aes(PC1 * 3.2, PC2 * 3.2, label = lab),
+            inherit.aes = FALSE, size = 3) +
+  labs(title = "Documents in cost space (PC1 = ICI)") + theme_minimal()
+```
+
+# Exploratory clustering (document profiles)
+
+```{r clustering}
+feat <- scale(as.matrix(m[cc, oc]))
+set.seed(1)
+wss <- sapply(1:8, function(k) kmeans(feat, k, nstart = 10)$tot.withinss)
+plot(1:8, wss, type = "b", pch = 19, xlab = "k", ylab = "within-cluster SS",
+     main = "Elbow plot");
+
+km <- kmeans(feat, centers = 3, nstart = 25)
+m$cluster <- NA; m$cluster[cc] <- factor(km$cluster)
+knitr::kable(round(aggregate(m[cc, oc], list(cluster = km$cluster), mean), 2),
+             caption = "Cluster centroids (standardized cost dims)")
+knitr::kable(table(type = m$type[cc], cluster = km$cluster),
+             caption = "Type × cluster cross-tab")
+ggplot(sc2, aes(PC1, PC2, color = factor(km$cluster), shape = type)) +
+  geom_point(alpha = .8) + labs(title = "Clusters in cost space", color = "cluster") +
+  theme_minimal()
+```
+
+# Measure correlation matrix
+
+```{r cormat}
+allm <- m[, c(oc, "ILI", "SPI", "compression")]
+cm <- cor(allm, use = "pairwise.complete.obs")
+cmlong <- as.data.frame(as.table(cm))
+ggplot(cmlong, aes(Var1, Var2, fill = Freq)) + geom_tile() +
+  scale_fill_gradient2(limits = c(-1, 1)) +
+  geom_text(aes(label = round(Freq, 2)), size = 2.6) +
+  labs(title = "Correlation matrix of original measures + indices", x = NULL, y = NULL) +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Export
+
+```{r export}
+write.csv(m, "data/processed/measures_with_indices.csv", row.names = FALSE)
+cat("Wrote data/processed/measures_with_indices.csv (measures + ICI/SNR/cluster)\n")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

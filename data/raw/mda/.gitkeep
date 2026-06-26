@@ -1,0 +1,2 @@
+# SEC 10-K / 10-Q MD&A sections land here as mda_100.csv (from edgar_mda_scraper.ipynb).
+# Study type = "mda" (folder name); form (10-K/10-Q) is kept as `source` after ingest.

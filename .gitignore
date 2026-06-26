@@ -1,0 +1,34 @@
+# Secrets — NEVER commit
+.Renviron
+.Renviron.*
+
+# R session junk
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Python / conda
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Editor / OS
+.positai/
+.DS_Store
+Thumbs.db
+
+# --- Data: keep folder structure (.gitkeep) + the analysis-ready dataset only ---
+# raw corpora = large source texts (filings/minutes/whitepapers) -> do NOT push
+data/raw/**
+!data/raw/
+!data/raw/*/
+!data/raw/**/.gitkeep
+# processed: ship measures.csv only (derived, no raw text); exclude the big corpus.csv
+data/processed/*
+!data/processed/measures.csv
+
+# --- Regenerable / large artifacts ---
+cache/
+output/
+*.log
